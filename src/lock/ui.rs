@@ -14,6 +14,10 @@ use std::time::Instant;
 const BOX_COLS: usize = 52;
 const BOX_ROWS: usize = 7;
 const LABEL_COLS: usize = 12;
+const MAX_SECRET_CHARS: usize = 256;
+/// Preallocated capacity so typing up to `MAX_SECRET_CHARS` UTF-8 chars never
+/// reallocates and leaves an unwiped heap copy behind.
+const SECRET_CAPACITY: usize = MAX_SECRET_CHARS * 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -65,7 +69,7 @@ impl Ui {
             header: canvas::header_lines(demo, line),
             demo,
             user,
-            secret: String::new(),
+            secret: String::with_capacity(SECRET_CAPACITY),
             phase: Phase::Idle,
             prompt: None,
             cancelled: false,
@@ -118,7 +122,8 @@ impl Ui {
         match (self.phase, k) {
             (Phase::Auth | Phase::Unlocked, _) => {}
             (Phase::Prompt, Key::Enter) => {
-                auth.send(Request::Answer(Some(std::mem::take(&mut self.secret))));
+                let answer = std::mem::replace(&mut self.secret, String::with_capacity(SECRET_CAPACITY));
+                auth.send(Request::Answer(Some(answer)));
                 self.phase = Phase::Auth;
             }
             (Phase::Prompt, Key::Esc) => {
@@ -131,7 +136,7 @@ impl Ui {
             // (and towards pam_faillock's lockout).
             (Phase::Idle, Key::Enter) if self.secret.is_empty() => {}
             (Phase::Idle, Key::Enter) => {
-                let secret = std::mem::take(&mut self.secret);
+                let secret = std::mem::replace(&mut self.secret, String::with_capacity(SECRET_CAPACITY));
                 auth.send(Request::Start { user: self.user.clone(), secret });
                 self.phase = Phase::Auth;
                 self.set_status(Status::Info("VERIFYING".into()));
@@ -143,7 +148,7 @@ impl Ui {
 
     fn edit(&mut self, k: Key) {
         match k {
-            Key::Char(c) if self.secret.chars().count() < 256 => self.secret.push(c),
+            Key::Char(c) if self.secret.chars().count() < MAX_SECRET_CHARS => self.secret.push(c),
             Key::Backspace => {
                 self.secret.pop();
             }
@@ -195,7 +200,7 @@ impl Ui {
         let bc = (cols.saturating_sub(BOX_COLS)) / 2;
         let br = (rows.saturating_sub(BOX_ROWS)) / 2 + 1;
         let (x0, y0) = (bc * cw, br * ch);
-        c.fill(x0 - cw, y0 - ch / 2, (BOX_COLS + 2) * cw, BOX_ROWS * ch + ch, 0);
+        c.fill(x0.saturating_sub(cw), y0.saturating_sub(ch / 2), (BOX_COLS + 2) * cw, BOX_ROWS * ch + ch, 0);
         c.frame(bc, br, BOX_COLS, BOX_ROWS, " TERMINAL LOCKED ", NORMAL);
 
         let value_col = bc + 4 + LABEL_COLS;
@@ -224,7 +229,7 @@ impl Ui {
         }
         c.text((bc + 4) * cw, row, &dots(label), if input { BRIGHT } else { DIM });
         c.text(value_col * cw, row, &shown, if input { BRIGHT } else { NORMAL });
-        if input && self.blink && (t * 2.0) as u32 % 2 == 0 {
+        if input && self.blink && ((t * 2.0) as u32).is_multiple_of(2) {
             c.fill((value_col + shown.chars().count()) * cw, row, cw, ch, BRIGHT);
         }
 
@@ -248,6 +253,38 @@ impl Ui {
         c.text((bc + 4) * cw, (br + 5) * ch, &status, level);
 
         let footer = "[ENTER] UNLOCK   [ESC] CLEAR";
-        c.text(cols.saturating_sub(footer.len()) / 2 * cw, (rows - 3) * ch, footer, DIM);
+        c.text(cols.saturating_sub(footer.len()) / 2 * cw, rows.saturating_sub(3) * ch, footer, DIM);
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        auth::wipe(&mut self.secret);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_font(width: u32, height: u32) -> Font {
+        let charsize = width.div_ceil(8) * height;
+        let mut data = vec![0x72, 0xb5, 0x4a, 0x86, 0, 0, 0, 0];
+        for v in [32u32, 0, 1, charsize, height, width] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.resize(32 + charsize as usize, 0);
+        Font::from_bytes(&data).unwrap()
+    }
+
+    #[test]
+    fn draw_on_narrow_screen_with_wide_font_does_not_panic() {
+        for (fw, fh, w, h) in [(16, 32, 480, 800), (16, 32, 32, 32)] {
+            let mut ui = Ui::new(test_font(fw, fh), "alice".into(), "DP-1", true);
+            ui.start = Instant::now() - Duration::from_secs(10);
+            let mut buf = vec![0u8; w * h];
+            ui.draw(&mut buf, w, h);
+        }
     }
 }

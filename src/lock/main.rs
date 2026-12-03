@@ -24,7 +24,7 @@ use smithay_client_toolkit::{
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode, PostAction,
-            generic::{FdWrapper, Generic},
+            generic::Generic,
             timer::{TimeoutAction, Timer},
         },
         calloop_wayland_source::WaylandSource,
@@ -50,6 +50,7 @@ use smithay_client_toolkit::{
 use std::{
     path::PathBuf,
     process::ExitCode,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -94,7 +95,13 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--config" => a.config = val()?.into(),
             "--mock" => a.mock = true,
-            "--unlock-after" => a.unlock_after = Some(val()?.parse().map_err(|_| "--unlock-after: bad number")?),
+            "--unlock-after" => {
+                let secs: f32 = val()?.parse().map_err(|_| "--unlock-after: bad number")?;
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err("--unlock-after: must be a non-negative finite number".into());
+                }
+                a.unlock_after = Some(secs);
+            }
             "--demo" => a.demo = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -156,7 +163,7 @@ struct App {
     /// After a suspend the tube powers on again.
     suspend: SuspendWatch,
     /// Blanks the screens before a suspend; None without logind.
-    logind: Option<logind::Logind>,
+    logind: Option<Rc<logind::Logind>>,
     /// When logind announced a suspend we are holding up until the
     /// screens show black.
     sleep_at: Option<Instant>,
@@ -174,6 +181,10 @@ fn run() -> Result<(), String> {
     let args = parse_args()?;
     if !args.mock && !auth::SERVICE_FILES.iter().any(|f| std::path::Path::new(f).exists()) {
         return Err(format!("{} is missing, so no password could unlock; not locking (see README)", auth::SERVICE_FILES[0]));
+    }
+    let user = user_name();
+    if !args.mock && user.is_empty() {
+        return Err("could not determine current user; not locking".into());
     }
     let (config, warning) = config::load(&args.config);
     if let Some(w) = warning {
@@ -208,7 +219,7 @@ fn run() -> Result<(), String> {
         locked: false,
         screens: Vec::new(),
         display: config.display,
-        ui: ui::Ui::new(font, user_name(), "", args.demo),
+        ui: ui::Ui::new(font, user, "", args.demo),
         tube: Tube::new(WARMUP),
         suspend: SuspendWatch::default(),
         logind: None,
@@ -232,17 +243,21 @@ fn run() -> Result<(), String> {
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| e.to_string())?;
     match logind::Logind::connect() {
         Ok(logind) => {
-            // SAFETY: the fd belongs to the bus, which lives in `app` for
-            // as long as the event loop.
-            let fd = unsafe { FdWrapper::new(logind.fd()) };
-            event_loop
+            let token = event_loop
                 .handle()
-                .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, app| {
-                    app.logind_events();
-                    Ok(PostAction::Continue)
+                .insert_source(Generic::new(logind.source(), Interest::READ, Mode::Level), |_, _, app| {
+                    if app.logind_events() {
+                        Ok(PostAction::Continue)
+                    } else {
+                        Ok(PostAction::Remove)
+                    }
                 })
                 .map_err(|e| e.to_string())?;
             app.logind = Some(logind);
+            // Drain any signal already read into sd-bus during `connect`/`inhibit`.
+            if !app.logind_events() {
+                event_loop.handle().remove(token);
+            }
         }
         Err(e) => eprintln!("foonlock: logind: {e}; the screen is not blanked before a suspend"),
     }
@@ -327,7 +342,15 @@ impl App {
     fn resize(&mut self, i: usize) {
         let s = &mut self.screens[i];
         let Some((w, h)) = s.size else { return };
-        let (pw, ph) = (w as usize * s.scale as usize, h as usize * s.scale as usize);
+        if w == 0 || h == 0 {
+            s.crt = None;
+            s.lum.clear();
+            s.buffers.clear();
+            s.bg = None;
+            return;
+        }
+        let scale = s.scale.max(1) as usize;
+        let (pw, ph) = (w as usize * scale, h as usize * scale);
         let crt = Crt::new(pw, ph, self.display.phosphor);
         s.lum = vec![0; crt.lw * crt.lh];
         s.crt = Some(crt);
@@ -353,7 +376,7 @@ impl App {
             && (self.screens.iter().all(|s| s.black_shown) || at.elapsed() >= SLEEP_TIMEOUT)
         {
             self.sleep_at = None;
-            if let Some(logind) = &mut self.logind {
+            if let Some(logind) = &self.logind {
                 logind.release();
             }
         }
@@ -445,26 +468,53 @@ impl App {
         s.black = collapse >= 1.0;
     }
 
-    fn logind_events(&mut self) {
-        let Some(logind) = &self.logind else { return };
-        for sleeping in logind.events() {
-            // Back to black: before a suspend so that is what the screen
-            // keeps, and after it for a fresh power-on.
-            self.tube.restart();
-            self.idle.input();
-            if sleeping {
-                self.sleep_at = Some(Instant::now());
-                for s in &mut self.screens {
-                    s.black_shown = false;
+    /// Processes pending logind signals; returns `false` if the bus
+    /// disconnected and the event source should be removed.
+    fn logind_events(&mut self) -> bool {
+        let mut sleeping_now = false;
+        loop {
+            let Some(logind) = &self.logind else { return false };
+            let events = match logind.events() {
+                Ok(events) => events,
+                Err(e) => {
+                    eprintln!("foonlock: logind disconnected: {e}");
+                    logind.release();
+                    self.logind = None;
+                    self.sleep_at = None;
+                    return false;
                 }
-            } else if let Some(logind) = &mut self.logind {
-                self.sleep_at = None;
-                logind.inhibit();
+            };
+            if events.is_empty() {
+                break;
+            }
+            let mut re_inhibited = false;
+            for sleeping in events {
+                // Back to black: before a suspend so that is what the screen
+                // keeps, and after it for a fresh power-on.
+                self.tube.restart();
+                self.idle.input();
+                if sleeping {
+                    self.sleep_at = Some(Instant::now());
+                    sleeping_now = true;
+                    for s in &mut self.screens {
+                        s.black_shown = false;
+                    }
+                } else if let Some(logind) = &self.logind {
+                    self.sleep_at = None;
+                    logind.inhibit();
+                    // `inhibit()` calls `sd_bus_call_method`, which may read a
+                    // subsequent signal into sd-bus's queue; loop to drain it.
+                    re_inhibited = true;
+                }
+            }
+            if !re_inhibited {
+                break;
             }
         }
-        if self.sleep_at.is_some() {
+        if sleeping_now || self.sleep_at.is_some() {
             self.tick();
         }
+        true
     }
 
     fn key(&mut self, k: Key) {
@@ -497,7 +547,7 @@ fn load_background(s: &mut Screen, display: &config::Display) {
 fn user_name() -> String {
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
+        if pw.is_null() || (*pw).pw_name.is_null() {
             return std::env::var("USER").unwrap_or_default();
         }
         std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
@@ -538,6 +588,7 @@ impl SessionLockHandler for App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
         let Some(i) = self.screen_index(surface) else { return };
+        let factor = factor.max(1);
         if self.screens[i].scale != factor {
             self.screens[i].scale = factor;
             surface.set_buffer_scale(factor);
@@ -572,6 +623,9 @@ impl OutputHandler for App {
         // Screens plugged in while locked get locked too.
         if self.lock.is_some() && !self.screens.iter().any(|s| s.output == output) {
             self.add_screen(output);
+            if !self.screens.iter().any(|s| s.prompt) {
+                self.pick_prompt();
+            }
         }
     }
 

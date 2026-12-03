@@ -91,11 +91,7 @@ fn spawn(check: Check) -> Auth {
 }
 
 /// Overwrites a password before it is dropped.
-pub fn wipe(s: &mut String) {
-    // SAFETY: zero bytes are valid UTF-8.
-    unsafe { s.as_bytes_mut().fill(0) };
-    s.clear();
-}
+pub use foongreet::wipe;
 
 // Linux-PAM, from <security/_pam_types.h>.
 const PAM_SUCCESS: c_int = 0;
@@ -196,22 +192,33 @@ extern "C" fn converse(n: c_int, msgs: *mut *const PamMessage, resp: *mut *mut P
             return PAM_BUF_ERR;
         }
         for i in 0..n {
-            let m = &**msgs.add(i);
-            let text = if m.msg.is_null() { String::new() } else { CStr::from_ptr(m.msg).to_string_lossy().into_owned() };
+            let msg_ptr = *msgs.add(i);
+            if msg_ptr.is_null() {
+                free_responses(out, n);
+                return PAM_CONV_ERR;
+            }
+            let m = &*msg_ptr;
+            let text = || {
+                if m.msg.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(m.msg).to_string_lossy().into_owned()
+                }
+            };
             let answer = match m.msg_style {
                 PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
                     let secret = m.msg_style == PAM_PROMPT_ECHO_OFF;
                     match conv.secret.take_if(|_| secret) {
                         Some(s) => Some(s),
-                        None => ask(conv, text, secret),
+                        None => ask(conv, text(), secret),
                     }
                 }
                 PAM_ERROR_MSG => {
-                    let _ = conv.tx.send(Event::Error(text));
+                    let _ = conv.tx.send(Event::Error(text()));
                     continue;
                 }
                 PAM_TEXT_INFO => {
-                    let _ = conv.tx.send(Event::Info(text));
+                    let _ = conv.tx.send(Event::Info(text()));
                     continue;
                 }
                 _ => None,

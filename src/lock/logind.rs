@@ -9,8 +9,10 @@
 use std::{
     cell::RefCell,
     ffi::{CStr, c_char, c_int, c_void},
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    io,
+    os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     ptr,
+    rc::Rc,
 };
 
 #[repr(C)]
@@ -60,23 +62,43 @@ const MANAGER: &CStr = c"org.freedesktop.login1.Manager";
 
 pub struct Logind {
     bus: *mut c_void,
-    /// PrepareForSleep values received since the last `events`; boxed so
-    /// the signal handler's pointer to it stays valid.
-    pending: Box<RefCell<Vec<bool>>>,
-    inhibitor: Option<OwnedFd>,
+    fd: RawFd,
+    /// PrepareForSleep values received since the last `events`; heap-allocated
+    /// behind a raw pointer so moving `Logind` never invalidates the pointer
+    /// registered with `sd_bus_match_signal`.
+    pending: *mut RefCell<Vec<bool>>,
+    inhibitor: RefCell<Option<OwnedFd>>,
+}
+
+/// Owned handle to the bus fd for `calloop`. Keeps `Logind` (and its bus fd)
+/// alive until the event loop deregisters and drops the source.
+pub struct BusFd(Rc<Logind>);
+
+impl AsFd for BusFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: `self.0` keeps `self.0.bus` (and therefore `self.0.fd`) open
+        // for at least as long as `BusFd` is alive.
+        unsafe { BorrowedFd::borrow_raw(self.0.fd) }
+    }
 }
 
 impl Logind {
-    pub fn connect() -> Result<Logind, String> {
+    pub fn connect() -> Result<Rc<Logind>, String> {
         let mut bus = ptr::null_mut();
-        // SAFETY: plain sd-bus calls; `pending` is boxed and outlives the
-        // bus, which is closed in Drop.
+        // SAFETY: plain sd-bus calls; `pending` is heap-allocated via
+        // `Box::into_raw` and freed in `Drop` after the bus is closed.
         unsafe {
             let rc = sd_bus_open_system(&mut bus);
             if rc < 0 {
-                return Err(format!("system bus: {}", std::io::Error::from_raw_os_error(-rc)));
+                return Err(format!("system bus: {}", io::Error::from_raw_os_error(-rc)));
             }
-            let mut logind = Logind { bus, pending: Box::default(), inhibitor: None };
+            let fd = sd_bus_get_fd(bus);
+            if fd < 0 {
+                sd_bus_flush_close_unref(bus);
+                return Err(format!("system bus fd: {}", io::Error::from_raw_os_error(-fd)));
+            }
+            let pending = Box::into_raw(Box::new(RefCell::new(Vec::new())));
+            let logind = Rc::new(Logind { bus, fd, pending, inhibitor: RefCell::new(None) });
             let rc = sd_bus_match_signal(
                 bus,
                 ptr::null_mut(),
@@ -85,10 +107,10 @@ impl Logind {
                 MANAGER.as_ptr(),
                 c"PrepareForSleep".as_ptr(),
                 on_prepare_for_sleep,
-                (&*logind.pending as *const RefCell<Vec<bool>>).cast_mut().cast(),
+                pending.cast(),
             );
             if rc < 0 {
-                return Err(format!("PrepareForSleep: {}", std::io::Error::from_raw_os_error(-rc)));
+                return Err(format!("PrepareForSleep: {}", io::Error::from_raw_os_error(-rc)));
             }
             logind.inhibit();
             Ok(logind)
@@ -96,21 +118,30 @@ impl Logind {
     }
 
     /// For the event loop: readable when there is something to `events`.
-    pub fn fd(&self) -> RawFd {
-        unsafe { sd_bus_get_fd(self.bus) }
+    pub fn source(self: &Rc<Self>) -> BusFd {
+        BusFd(Rc::clone(self))
     }
 
     /// Reads the bus; returns PrepareForSleep values (true: about to
-    /// sleep, false: resumed) in order.
-    pub fn events(&self) -> Vec<bool> {
+    /// sleep, false: resumed) in order, or an error if the bus disconnected.
+    pub fn events(&self) -> Result<Vec<bool>, io::Error> {
         // SAFETY: the bus is open; the handler only touches `pending`.
-        while unsafe { sd_bus_process(self.bus, ptr::null_mut()) } > 0 {}
-        self.pending.take()
+        loop {
+            let rc = unsafe { sd_bus_process(self.bus, ptr::null_mut()) };
+            if rc < 0 {
+                return Err(io::Error::from_raw_os_error(-rc));
+            }
+            if rc == 0 {
+                break;
+            }
+        }
+        // SAFETY: `pending` is valid until `Drop`; no callback runs concurrently.
+        Ok(unsafe { (*self.pending).take() })
     }
 
     /// Takes a sleep delay inhibitor, unless held already.
-    pub fn inhibit(&mut self) {
-        if self.inhibitor.is_some() {
+    pub fn inhibit(&self) {
+        if self.inhibitor.borrow().is_some() {
             return;
         }
         let mut error = BusError { name: ptr::null(), message: ptr::null(), need_free: 0 };
@@ -142,7 +173,7 @@ impl Logind {
             if sd_bus_message_read(reply, c"h".as_ptr(), &mut fd as *mut c_int) >= 0 && fd >= 0 {
                 let dup = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
                 if dup >= 0 {
-                    self.inhibitor = Some(OwnedFd::from_raw_fd(dup));
+                    *self.inhibitor.borrow_mut() = Some(OwnedFd::from_raw_fd(dup));
                 }
             }
             sd_bus_message_unref(reply);
@@ -150,14 +181,19 @@ impl Logind {
     }
 
     /// Lets the suspend go ahead.
-    pub fn release(&mut self) {
-        self.inhibitor = None;
+    pub fn release(&self) {
+        *self.inhibitor.borrow_mut() = None;
     }
 }
 
 impl Drop for Logind {
     fn drop(&mut self) {
-        unsafe { sd_bus_flush_close_unref(self.bus) };
+        // SAFETY: close the bus first so `on_prepare_for_sleep` cannot be
+        // invoked after `pending` is freed.
+        unsafe {
+            sd_bus_flush_close_unref(self.bus);
+            drop(Box::from_raw(self.pending));
+        }
     }
 }
 
@@ -165,8 +201,10 @@ extern "C" fn on_prepare_for_sleep(msg: *mut c_void, userdata: *mut c_void, _: *
     let mut sleeping: c_int = 0;
     // SAFETY: userdata is Logind::pending; "b" reads into an int.
     unsafe {
-        if sd_bus_message_read(msg, c"b".as_ptr(), &mut sleeping as *mut c_int) >= 0 {
-            (*userdata.cast::<RefCell<Vec<bool>>>()).borrow_mut().push(sleeping != 0);
+        if sd_bus_message_read(msg, c"b".as_ptr(), &mut sleeping as *mut c_int) >= 0
+            && let Ok(mut pending) = (*userdata.cast::<RefCell<Vec<bool>>>()).try_borrow_mut()
+        {
+            pending.push(sleeping != 0);
         }
     }
     0
