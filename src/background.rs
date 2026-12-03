@@ -22,6 +22,9 @@ pub fn load(path: &Path, w: usize, h: usize, dim: f32) -> Result<Vec<u8>, String
         ColorType::Indexed => return Err(err(&"unexpanded indexed image")),
     };
     let (iw, ih) = (info.width as usize, info.height as usize);
+    if iw == 0 || ih == 0 || w == 0 || h == 0 {
+        return Err(err(&"zero image dimension"));
+    }
     let luma = |x: usize, y: usize| -> f32 {
         let p = &buf[y * info.line_size + x * channels..];
         if channels < 3 {
@@ -36,10 +39,10 @@ pub fn load(path: &Path, w: usize, h: usize, dim: f32) -> Result<Vec<u8>, String
     let (ox, oy) = ((iw as f32 - w as f32 * scale) / 2.0, (ih as f32 - h as f32 * scale) / 2.0);
     let mut out = vec![0u8; w * h];
     for y in 0..h {
-        let y0 = (oy + y as f32 * scale) as usize;
+        let y0 = ((oy + y as f32 * scale) as usize).min(ih - 1);
         let y1 = ((oy + (y + 1) as f32 * scale) as usize).clamp(y0 + 1, ih);
         for x in 0..w {
-            let x0 = (ox + x as f32 * scale) as usize;
+            let x0 = ((ox + x as f32 * scale) as usize).min(iw - 1);
             let x1 = ((ox + (x + 1) as f32 * scale) as usize).clamp(x0 + 1, iw);
             // Box filter over the source block.
             let mut sum = 0.0;

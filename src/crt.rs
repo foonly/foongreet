@@ -162,6 +162,8 @@ pub struct Crt {
     sharp: Vec<u8>,
     glow: Vec<u8>,
     tmp: Vec<u16>,
+    blur_acc: Vec<u32>,
+    blur_prefix: Vec<u32>,
     /// Per low-res pixel: its sharp and glow values and those of its
     /// right-hand neighbour, packed so `shade` needs a single load.
     pairs: Vec<u32>,
@@ -275,6 +277,8 @@ impl Crt {
             sharp: vec![0; n],
             glow: vec![0; n],
             tmp: vec![0; n],
+            blur_acc: vec![0; lw],
+            blur_prefix: vec![0; lw + 2 * GLOW_RADIUS + 1],
             pairs: vec![0; n],
             noise: noise_texture(),
             palette: palette(phosphor),
@@ -304,6 +308,9 @@ impl Crt {
     /// back from 1 to 0 for power-on. At 1 the screen is black.
     pub fn render(&mut self, lum: &[u8], t: f32, collapse: f32, out: &mut [u32], stride: usize) {
         let (lw, lh) = (self.lw, self.lh);
+        if lw == 0 || lh == 0 || self.ow == 0 || self.oh == 0 || stride < self.ow || lum.len() < lw * lh {
+            return;
+        }
 
         let dt = self.last.map_or(DECAY_FRAME, |l| l.elapsed().as_secs_f32());
         self.last = Some(Instant::now());
@@ -324,18 +331,37 @@ impl Crt {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            let off = seed as usize % (NOISE_LEN - lw);
             let row = y * lw..(y + 1) * lw;
             let (lum, phos, sharp) = (&lum[row.clone()], &mut self.phos[row.clone()], &mut self.sharp[row]);
-            for (((&l, p), s), &n) in lum.iter().zip(phos).zip(sharp).zip(&self.noise[off..off + lw]) {
-                // (p * decay) >> 8, as a high multiply.
-                let kept = ((*p as u32 * ((decay << 8) as u32)) >> 16) as u16;
-                *p = ((l as u16) << 8).max(kept);
-                *s = (((*p >> 8) * flicker >> 8) + bar + n as u16).min(255) as u8;
+            if lw < NOISE_LEN {
+                let off = seed as usize % (NOISE_LEN - lw);
+                for (((&l, p), s), &n) in lum.iter().zip(phos).zip(sharp).zip(&self.noise[off..off + lw]) {
+                    // (p * decay) >> 8, as a high multiply.
+                    let kept = ((*p as u32 * ((decay << 8) as u32)) >> 16) as u16;
+                    *p = ((l as u16) << 8).max(kept);
+                    *s = ((((*p >> 8) * flicker) >> 8) + bar + n as u16).min(255) as u8;
+                }
+            } else {
+                let off = seed as usize % NOISE_LEN;
+                for (x, ((&l, p), s)) in lum.iter().zip(phos).zip(sharp).enumerate() {
+                    let n = self.noise[(off + x) & (NOISE_LEN - 1)];
+                    let kept = ((*p as u32 * ((decay << 8) as u32)) >> 16) as u16;
+                    *p = ((l as u16) << 8).max(kept);
+                    *s = ((((*p >> 8) * flicker) >> 8) + bar + n as u16).min(255) as u8;
+                }
             }
         }
 
-        box_blur(&self.sharp, &mut self.tmp, &mut self.glow, &mut self.pairs, lw, lh);
+        box_blur(
+            &self.sharp,
+            &mut self.tmp,
+            &mut self.glow,
+            &mut self.pairs,
+            &mut self.blur_acc,
+            &mut self.blur_prefix,
+            lw,
+            lh,
+        );
 
         // Power-off: squash vertically first, then horizontally to a dot.
         let sy = (1.0 - collapse * 1.6).max(0.004);
@@ -362,7 +388,7 @@ impl Crt {
                     } else {
                         let (x, y) = rot.to_screen(xs as usize, ys as usize, ow, oh);
                         let m = map.get(y * ow + x);
-                        let v = (shade(m, pairs) * boost >> 8) + (flash * m.glow as u32 / 255);
+                        let v = ((shade(m, pairs) * boost) >> 8) + (flash * m.glow as u32 / 255);
                         pal[v.min(255) as u8 as usize]
                     };
                 }
@@ -379,7 +405,7 @@ fn shade(m: Sample, pairs: &[u32]) -> u32 {
     let f = m.frac as u32;
     let blend = |a: u32, b: u32| (a * (256 - f) + b * f) >> 8;
     let s = blend(p & 0xff, p >> 16 & 0xff) * m.sharp as u32;
-    let g = (blend(p >> 8 & 0xff, p >> 24) * GLOW >> 8) * m.glow as u32;
+    let g = ((blend(p >> 8 & 0xff, p >> 24) * GLOW) >> 8) * m.glow as u32;
     ((s + g + BASE * m.glow as u32) / 255).min(255)
 }
 
@@ -418,7 +444,7 @@ fn shade_block(p: &[u32; LANES], f: &[u8; LANES], ws: &[u8; LANES], wg: &[u8; LA
         let (s0, g0, s1, g1) = (byte(0), byte(8), byte(16), byte(24));
         let (f, ws, wg) = (f[k] as u16, ws[k] as u16, wg[k] as u16);
         let s = ((s0 * (256 - f) + s1 * f) >> 8) * ws;
-        let g = (((g0 * (256 - f) + g1 * f) >> 8) * GLOW as u16 >> 8) * wg;
+        let g = ((((g0 * (256 - f) + g1 * f) >> 8) * GLOW as u16) >> 8) * wg;
         let x = s.saturating_add(g).saturating_add(BASE as u16 * wg).min(255 * 255);
         // x / 255, exact for x < 65535.
         ((x + 1 + (x >> 8)) >> 8) as u8
@@ -430,6 +456,9 @@ fn shade_block(p: &[u32; LANES], f: &[u8; LANES], ws: &[u8; LANES], wg: &[u8; LA
 /// a row has no neighbour; the map never blends past it.
 fn pack_row(sharp: &[u8], glow: &[u8], pairs: &mut [u32]) {
     let w = pairs.len();
+    if w == 0 {
+        return;
+    }
     let pack = |s0: u8, g0: u8, s1: u8, g1: u8| u32::from_le_bytes([s0, g0, s1, g1]);
     for x in 0..w - 1 {
         pairs[x] = pack(sharp[x], glow[x], sharp[x + 1], glow[x + 1]);
@@ -439,6 +468,9 @@ fn pack_row(sharp: &[u8], glow: &[u8], pairs: &mut [u32]) {
 
 /// `flat` leaves out the curvature, vignette and tube edge.
 fn build_map(ow: usize, oh: usize, lw: usize, lh: usize, scale: usize, flat: bool) -> Vec<Sample> {
+    if ow == 0 || oh == 0 || lw == 0 || lh == 0 {
+        return Vec::new();
+    }
     let (curve_x, curve_y) = if flat { (0.0, 0.0) } else { (CURVE_X, CURVE_Y) };
     let aspect = ow as f32 / oh as f32;
     let mut map = vec![Sample::default(); ow * oh];
@@ -503,15 +535,25 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// packs `pairs` (see `Crt::pairs`) from `src` and the result while each
 /// row is still in cache. Both passes run row by row; the vertical one
 /// keeps a running sum per column, so it never walks memory column-wise.
-fn box_blur(src: &[u8], tmp: &mut [u16], dst: &mut [u8], pairs: &mut [u32], w: usize, h: usize) {
+#[allow(clippy::too_many_arguments)]
+fn box_blur(
+    src: &[u8],
+    tmp: &mut [u16],
+    dst: &mut [u8],
+    pairs: &mut [u32],
+    acc: &mut [u32],
+    prefix: &mut [u32],
+    w: usize,
+    h: usize,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
     // A constant radius turns the divisions into multiplies, which (unlike
     // divisions) vectorize.
     const R: usize = GLOW_RADIUS;
     let (r, div) = (R, (2 * R + 1) as u32);
-    let mut acc = vec![0u32; w];
-    // Prefix sums of a row with its edge pixels repeated r times on each
-    // side; a window sum is then the difference of two of them.
-    let mut prefix = vec![0u32; w + 2 * r + 1];
+    prefix[0] = 0;
     for pass in 0..2 {
         let input: &[u8] = if pass == 0 { src } else { dst };
         for y in 0..h {
@@ -541,7 +583,7 @@ fn box_blur(src: &[u8], tmp: &mut [u16], dst: &mut [u8], pairs: &mut [u32], w: u
             *a = row(0)[x] as u32 * (r as u32 + 1);
         }
         for y in 1..=r {
-            for (a, &v) in acc.iter_mut().zip(row(y)) {
+            for (a, &v) in acc.iter_mut().zip(row(y.min(h - 1))) {
                 *a += v as u32;
             }
         }
@@ -619,5 +661,15 @@ mod tests {
     fn rotated_size() {
         let crt = Crt::rotated(1440, 960, Phosphor::Amber, Rotation::R90);
         assert!(crt.lh > crt.lw, "{}x{}", crt.lw, crt.lh);
+    }
+
+    #[test]
+    fn small_and_zero_sizes_do_not_panic() {
+        for (w, h) in [(0, 0), (1, 1), (10, 3), (3, 10)] {
+            let mut crt = Crt::new(w, h, Phosphor::Amber);
+            let lum = vec![128u8; crt.lw * crt.lh];
+            let mut out = vec![0u32; w * h];
+            crt.render(&lum, 0.0, 0.0, &mut out, w);
+        }
     }
 }

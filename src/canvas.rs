@@ -20,8 +20,10 @@ pub struct Canvas<'a> {
 
 impl Canvas<'_> {
     pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, v: u8) {
-        for yy in y.min(self.h)..(y + h).min(self.h) {
-            self.buf[yy * self.w + x.min(self.w)..yy * self.w + (x + w).min(self.w)].fill(v);
+        let x0 = x.min(self.w);
+        let x1 = x.saturating_add(w).min(self.w);
+        for yy in y.min(self.h)..y.saturating_add(h).min(self.h) {
+            self.buf[yy * self.w + x0..yy * self.w + x1].fill(v);
         }
     }
 
@@ -47,14 +49,19 @@ impl Canvas<'_> {
 
     /// Double-line box in character cells with a centered title.
     pub fn frame(&mut self, col: usize, row: usize, w: usize, h: usize, title: &str, v: u8) {
+        if w < 2 || h < 2 {
+            return;
+        }
         let (cw, ch) = (self.font.width, self.font.height);
-        let mut top: Vec<char> = std::iter::once('╔').chain(std::iter::repeat_n('═', w - 2)).chain(['╗']).collect();
-        let start = (w - title.chars().count()) / 2;
-        for (i, c) in title.chars().enumerate() {
+        let inner = w - 2;
+        let mut top: Vec<char> = std::iter::once('╔').chain(std::iter::repeat_n('═', inner)).chain(['╗']).collect();
+        let title_chars: Vec<char> = title.chars().take(inner).collect();
+        let start = 1 + (inner - title_chars.len()) / 2;
+        for (i, c) in title_chars.into_iter().enumerate() {
             top[start + i] = c;
         }
         let top: String = top.into_iter().collect();
-        let bottom: String = std::iter::once('╚').chain(std::iter::repeat_n('═', w - 2)).chain(['╝']).collect();
+        let bottom: String = std::iter::once('╚').chain(std::iter::repeat_n('═', inner)).chain(['╝']).collect();
         self.text(col * cw, row * ch, &top, v);
         self.text(col * cw, (row + h - 1) * ch, &bottom, v);
         for r in row + 1..row + h - 1 {
@@ -67,6 +74,9 @@ impl Canvas<'_> {
     /// the top right. Returns whether the header has finished typing.
     pub fn header(&mut self, lines: &[String], t: f32, demo: bool) -> bool {
         let (cw, ch) = (self.font.width, self.font.height);
+        if cw == 0 || ch == 0 {
+            return true;
+        }
         let mut budget = (t * TYPE_RATE) as usize;
         for (i, line) in lines.iter().enumerate() {
             let n = line.chars().count().min(budget);
@@ -133,5 +143,31 @@ fn clock() -> String {
             tm.tm_min,
             tm.tm_sec
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_font(width: u32, height: u32) -> Font {
+        let charsize = width.div_ceil(8) * height;
+        let mut data = vec![0x72, 0xb5, 0x4a, 0x86, 0, 0, 0, 0];
+        for v in [32u32, 0, 1, charsize, height, width] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.resize(32 + charsize as usize, 0);
+        Font::from_bytes(&data).unwrap()
+    }
+
+    #[test]
+    fn frame_handles_small_sizes_and_long_titles() {
+        let font = test_font(8, 16);
+        let mut buf = vec![0u8; 64 * 64];
+        let mut c = Canvas { buf: &mut buf, w: 64, h: 64, font: &font };
+        c.frame(0, 0, 0, 0, "TITLE", NORMAL);
+        c.frame(0, 0, 1, 1, "TITLE", NORMAL);
+        c.frame(0, 0, 2, 2, "LONG TITLE", NORMAL);
+        c.frame(0, 0, 6, 3, "VERY LONG TITLE", NORMAL);
     }
 }
