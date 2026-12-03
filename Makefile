@@ -79,7 +79,12 @@ install-lock:
 	@test -x $(LOCK_BIN) || { echo "$(LOCK_BIN) not found; run 'make lock' as your user first"; exit 1; }
 	install -Dm755 $(LOCK_BIN) $(DESTDIR)$(BINDIR)/foonlock
 	@# Without it PAM falls back to "other" and nothing could unlock.
-	install -Dm644 pam/foonlock $(PAM_FILE)
+	@# Never overwrite an existing PAM config.
+	@if [ -e $(PAM_FILE) ]; then \
+		echo "keeping existing $(PAM_FILE)"; \
+	else \
+		install -Dm644 pam/foonlock $(PAM_FILE) && echo "installed $(PAM_FILE)"; \
+	fi
 	@echo
 	@echo "In ~/.config/hypr/hypridle.conf, under general:"
 	@echo "  lock_cmd = pidof foonlock || $(BINDIR)/foonlock"

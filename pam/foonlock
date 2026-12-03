@@ -1,4 +1,5 @@
 #%PAM-1.0
 # PAM configuration for foonlock, installed as /etc/pam.d/foonlock.
-# Same password check as a console login.
+# Same password check as a console login (on Fedora/RHEL you may prefer
+# `auth include system-auth`; on Debian/Ubuntu, `@include common-auth`).
 auth       include      login
