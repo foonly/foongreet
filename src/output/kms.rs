@@ -14,6 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
+    time::{Duration, Instant},
 };
 
 struct Card(File);
@@ -57,11 +58,13 @@ pub struct Kms {
     warning: Option<String>,
 }
 
+type FillFn<'a> = &'a mut dyn FnMut(usize, usize, &mut [u32], usize);
+
 impl Kms {
     /// `output` names the connector for the login (e.g. "DP-1"); the first
     /// connected one is used if it is unset or not connected. `fill` draws
     /// the static image for the other screens.
-    pub fn open(output: Option<&str>, fill: &mut dyn FnMut(usize, usize, &mut [u32], usize)) -> io::Result<Kms> {
+    pub fn open(output: Option<&str>, fill: FillFn<'_>) -> io::Result<Kms> {
         let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no DRM device with a connected display");
         for i in 0..8 {
             let path = format!("/dev/dri/card{i}");
@@ -161,12 +164,7 @@ impl Kms {
         }
     }
 
-    fn finish(
-        card: Card,
-        mut heads: Vec<Head>,
-        output: Option<&str>,
-        fill: &mut dyn FnMut(usize, usize, &mut [u32], usize),
-    ) -> io::Result<Kms> {
+    fn finish(card: Card, mut heads: Vec<Head>, output: Option<&str>, fill: FillFn<'_>) -> io::Result<Kms> {
         let (cur, warning) = Self::pick(&heads, output);
         for head in &mut heads {
             if head.lid_closed {
@@ -212,16 +210,44 @@ impl Kms {
         if !self.flip_pending {
             return;
         }
-        let mut pfd = libc::pollfd { fd: self.card.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // Bounded wait: if we lost the VT the event may never arrive.
-        if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
-            if let Ok(events) = self.card.receive_events() {
-                events.for_each(drop);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd { fd: self.card.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.needs_modeset = true;
+                break;
             }
-        } else {
-            self.needs_modeset = true;
+            if rc == 0 {
+                self.needs_modeset = true;
+                break;
+            }
+            if let Ok(events) = self.card.receive_events() {
+                if events.into_iter().any(|e| matches!(e, drm::control::Event::PageFlip(_))) {
+                    break;
+                }
+            } else {
+                self.needs_modeset = true;
+                break;
+            }
         }
         self.flip_pending = false;
+    }
+
+    /// Drains any stale unread DRM events (e.g. a flip event that arrived
+    /// after `wait_flip` timed out during a VT switch).
+    fn drain_events(&self) {
+        let mut pfd = libc::pollfd { fd: self.card.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        while unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+            let Ok(events) = self.card.receive_events() else { break };
+            events.for_each(drop);
+        }
     }
 
     fn modeset(&self, head: &Head, fb: framebuffer::Handle) -> io::Result<()> {
@@ -259,6 +285,7 @@ impl Output for Kms {
         if self.needs_modeset {
             // Fails while another VT holds DRM master; retried next frame.
             if self.modeset(head, fb).is_ok() {
+                self.drain_events();
                 self.needs_modeset = false;
                 self.front = back;
                 if self.others_stale {
@@ -322,6 +349,7 @@ impl Output for Kms {
     fn acquire(&mut self) {
         // Fails only if someone else is master; the modeset retries.
         let _ = self.card.acquire_master_lock();
+        self.drain_events();
         self.needs_modeset = true;
         self.others_stale = true;
     }
