@@ -1,5 +1,19 @@
 # Changelog
 
+### 0.3.1 (2026-12-03)
+
+#### Bug Fixes
+
+- paper: validate gradient hex digits and finite --dim (496b7aa)
+- greeter: fix auth cancel race, secret wiping, NSS shells, and TTY decode (5fe2403)
+- lock: fix logind FFI lifetimes, PAM guards, reconnect, and layout panics (fe4ce5b)
+- output: handle KMS EINTR/stale flips and use visible fbdev dimensions (072e55a)
+- harden secret wiping, font/image parsing, CRT bounds, and battery math (68d25a7)
+
+#### Maintenance
+
+- preserve existing PAM config on install-lock (680b55c)
+
 ## 0.3.0 (2026-11-21)
 
 #### Features
