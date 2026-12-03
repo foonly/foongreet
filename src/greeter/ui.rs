@@ -26,7 +26,7 @@ enum Field {
     Session,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     /// Editing the form.
     Idle,
@@ -47,6 +47,10 @@ enum Status {
 const BOX_COLS: usize = 52;
 const BOX_ROWS: usize = 9;
 const LABEL_COLS: usize = 12;
+const MAX_FIELD_CHARS: usize = 256;
+/// Preallocated capacity so typing up to `MAX_FIELD_CHARS` UTF-8 chars never
+/// reallocates and leaves an unwiped heap copy behind.
+const SECRET_CAPACITY: usize = MAX_FIELD_CHARS * 4;
 
 pub struct Ui {
     font: Font,
@@ -65,6 +69,8 @@ pub struct Ui {
     state: State,
 
     phase: Phase,
+    /// Number of greetd requests sent whose responses have not arrived yet.
+    in_flight: usize,
     pending_secret: Option<String>,
     prompt: Option<(String, bool)>,
     status: Status,
@@ -91,6 +97,7 @@ impl Ui {
     /// `user` overrides the remembered user when non-empty.
     /// `demo` replaces machine details and the remembered user with made-up
     /// values, for screenshots.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         font: Font,
         bg: Option<Vec<u8>>,
@@ -114,12 +121,13 @@ impl Ui {
             header: canvas::header_lines(demo, &tty::name()),
             demo,
             user,
-            secret: String::new(),
+            secret: String::with_capacity(SECRET_CAPACITY),
             focus,
             sessions,
             session,
             state,
             phase: Phase::Idle,
+            in_flight: 0,
             pending_secret: None,
             prompt: None,
             status: Status::Ready,
@@ -187,6 +195,22 @@ impl Ui {
         }
     }
 
+    fn send(&mut self, auth: &Auth, req: Request) {
+        self.in_flight += 1;
+        auth.send(req);
+    }
+
+    fn take_secret(&mut self) -> String {
+        std::mem::replace(&mut self.secret, String::with_capacity(SECRET_CAPACITY))
+    }
+
+    fn wipe_pending_secret(&mut self) {
+        if let Some(s) = &mut self.pending_secret {
+            foongreet::wipe(s);
+        }
+        self.pending_secret = None;
+    }
+
     pub fn key(&mut self, k: Key, auth: &Auth) {
         if k == Key::Interrupt {
             self.interrupted = true;
@@ -213,8 +237,8 @@ impl Ui {
             Phase::Prompt => {
                 return match k {
                     Key::Enter => {
-                        let answer = std::mem::take(&mut self.secret);
-                        auth.send(Request::PostAuthMessageResponse { response: Some(answer) });
+                        let answer = self.take_secret();
+                        self.send(auth, Request::PostAuthMessageResponse { response: Some(answer) });
                         self.phase = Phase::Auth;
                     }
                     Key::Esc => self.cancel(auth, Status::Info("CANCELLED".into())),
@@ -245,7 +269,7 @@ impl Ui {
             Key::Right if self.focus == Field::Session => self.session = (self.session + 1) % self.sessions.len(),
             Key::Enter if self.focus == Field::User && !self.user.is_empty() => self.focus = Field::Secret,
             Key::Enter => self.submit(auth),
-            Key::Esc => self.secret.clear(),
+            Key::Esc => foongreet::wipe(&mut self.secret),
             _ => self.edit(k),
         }
     }
@@ -262,17 +286,24 @@ impl Ui {
     }
 
     fn edit(&mut self, k: Key) {
-        let field = match self.focus {
-            Field::User if self.phase == Phase::Idle => &mut self.user,
-            Field::Secret => &mut self.secret,
+        let is_secret = match self.focus {
+            Field::User if self.phase == Phase::Idle => false,
+            Field::Secret => true,
             _ => return,
         };
+        let field = if is_secret { &mut self.secret } else { &mut self.user };
         match k {
-            Key::Char(c) if field.chars().count() < 256 => field.push(c),
+            Key::Char(c) if field.chars().count() < MAX_FIELD_CHARS => field.push(c),
             Key::Backspace => {
                 field.pop();
             }
-            Key::ClearLine => field.clear(),
+            Key::ClearLine => {
+                if is_secret {
+                    foongreet::wipe(field);
+                } else {
+                    field.clear();
+                }
+            }
             _ => {}
         }
     }
@@ -282,51 +313,57 @@ impl Ui {
             self.focus = Field::User;
             return self.set_status(Status::Error("USER REQUIRED".into()));
         }
-        self.pending_secret = Some(std::mem::take(&mut self.secret));
+        self.wipe_pending_secret();
+        self.pending_secret = Some(self.take_secret());
         self.phase = Phase::Auth;
         self.set_status(Status::Info("AUTHENTICATING".into()));
-        auth.send(Request::CreateSession { username: self.user.clone() });
+        self.send(auth, Request::CreateSession { username: self.user.clone() });
     }
 
     fn cancel(&mut self, auth: &Auth, status: Status) {
-        self.pending_secret = None;
+        self.wipe_pending_secret();
         self.prompt = None;
-        self.secret.clear();
+        foongreet::wipe(&mut self.secret);
         self.focus = Field::Secret;
         self.phase = Phase::Cancelling;
         self.set_status(status);
-        auth.send(Request::CancelSession);
+        self.send(auth, Request::CancelSession);
     }
 
     pub fn response(&mut self, resp: Response, auth: &Auth) {
+        self.in_flight = self.in_flight.saturating_sub(1);
         if self.phase == Phase::Cancelling {
-            self.phase = Phase::Idle;
+            if self.in_flight == 0 {
+                self.phase = Phase::Idle;
+            }
             return;
         }
         match resp {
             Response::AuthMessage { auth_message_type: kind, auth_message: msg } => match kind {
                 AuthMessageType::Secret if self.pending_secret.is_some() => {
-                    auth.send(Request::PostAuthMessageResponse { response: self.pending_secret.take() });
+                    let response = self.pending_secret.take();
+                    self.send(auth, Request::PostAuthMessageResponse { response });
                 }
                 AuthMessageType::Secret | AuthMessageType::Visible => {
                     let label = msg.trim().trim_end_matches(':').to_uppercase();
                     self.prompt = Some((label, matches!(kind, AuthMessageType::Secret)));
-                    self.secret.clear();
+                    foongreet::wipe(&mut self.secret);
                     self.focus = Field::Secret;
                     self.phase = Phase::Prompt;
                     self.set_status(Status::Info("ADDITIONAL INPUT REQUIRED".into()));
                 }
                 AuthMessageType::Info => {
                     self.set_status(Status::Info(msg.trim().to_uppercase()));
-                    auth.send(Request::PostAuthMessageResponse { response: None });
+                    self.send(auth, Request::PostAuthMessageResponse { response: None });
                 }
                 AuthMessageType::Error => {
                     self.set_status(Status::Error(msg.trim().to_uppercase()));
-                    auth.send(Request::PostAuthMessageResponse { response: None });
+                    self.send(auth, Request::PostAuthMessageResponse { response: None });
                 }
             },
             Response::Success if self.phase == Phase::Starting => self.done = true,
-            Response::Success => {
+            Response::Success if self.phase == Phase::Auth => {
+                self.wipe_pending_secret();
                 let s = &self.sessions[self.session];
                 let cmd = if s.cmd.is_empty() { vec![sessions::login_shell(&self.user)] } else { s.cmd.clone() };
                 let name = s.name.to_uppercase();
@@ -335,11 +372,12 @@ impl Ui {
                 if let Err(e) = self.state.save() {
                     eprintln!("foongreet: saving state: {e}");
                 }
-                auth.send(Request::StartSession { cmd, env: s.env.clone() });
+                self.send(auth, Request::StartSession { cmd, env: s.env.clone() });
                 self.prompt = None;
                 self.phase = Phase::Starting;
                 self.set_status(Status::Info(format!("LOADING {name}")));
             }
+            Response::Success => {}
             Response::Error { error_type, description } => {
                 let msg = match error_type {
                     ErrorType::AuthError => "ACCESS DENIED".to_string(),
@@ -370,10 +408,10 @@ impl Ui {
         let bc = (cols.saturating_sub(BOX_COLS)) / 2;
         let br = (rows.saturating_sub(BOX_ROWS)) / 2 + 1;
         let (x0, y0) = (bc * cw, br * ch);
-        c.fill(x0 - cw, y0 - ch / 2, (BOX_COLS + 2) * cw, BOX_ROWS * ch + ch, 0);
+        c.fill(x0.saturating_sub(cw), y0.saturating_sub(ch / 2), (BOX_COLS + 2) * cw, BOX_ROWS * ch + ch, 0);
         c.frame(bc, br, BOX_COLS, BOX_ROWS, " SYSTEM LOGIN ", NORMAL);
 
-        let blink = self.blink && (t * 2.0) as u32 % 2 == 0;
+        let blink = self.blink && ((t * 2.0) as u32).is_multiple_of(2);
         let input = matches!(self.phase, Phase::Idle | Phase::Prompt);
         let value_col = bc + 4 + LABEL_COLS;
         let value_cols = BOX_COLS - 6 - LABEL_COLS;
@@ -446,7 +484,90 @@ impl Ui {
         let power = format!("[F1] POWER OFF   [F2] REBOOT   {screen}[F4] ROTATE");
         let footer = ["[TAB] FIELD   [</>] SESSION   [ENTER] LOGIN   [ESC] CLEAR", power.as_str()];
         for (i, line) in footer.iter().enumerate() {
-            c.text(cols.saturating_sub(line.len()) / 2 * cw, (rows - 3 + i) * ch, line, DIM);
+            c.text(cols.saturating_sub(line.len()) / 2 * cw, rows.saturating_sub(3).saturating_add(i) * ch, line, DIM);
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        foongreet::wipe(&mut self.secret);
+        self.wipe_pending_secret();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_font(width: u32, height: u32) -> Font {
+        let charsize = width.div_ceil(8) * height;
+        let mut data = vec![0x72, 0xb5, 0x4a, 0x86, 0, 0, 0, 0];
+        for v in [32u32, 0, 1, charsize, height, width] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.resize(32 + charsize as usize, 0);
+        Font::from_bytes(&data).unwrap()
+    }
+
+    fn test_ui(font_w: u32, font_h: u32, w: usize, h: usize) -> Ui {
+        let dir = std::env::temp_dir().join(format!("foongreet-ui-test-{}", std::process::id()));
+        let sessions = vec![Session { name: "Shell".into(), cmd: Vec::new(), env: Vec::new() }];
+        Ui::new(
+            test_font(font_w, font_h),
+            None,
+            w,
+            h,
+            sessions,
+            "alice".into(),
+            State::load(dir),
+            Power::new(Vec::new(), Vec::new(), true),
+            true,
+        )
+    }
+
+    #[test]
+    fn cancel_during_auth_drains_both_responses() {
+        let mut ui = test_ui(8, 16, 640, 480);
+        let (auth, req_rx, _resp_tx) = Auth::test_pair();
+
+        // Type password and submit -> CreateSession in flight (in_flight == 1).
+        ui.key(Key::Char('p'), &auth);
+        ui.key(Key::Enter, &auth);
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::CreateSession { .. }));
+        assert_eq!(ui.in_flight, 1);
+
+        // Press Esc while CreateSession is still in flight -> CancelSession queued (in_flight == 2).
+        ui.key(Key::Esc, &auth);
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::CancelSession));
+        assert_eq!(ui.phase, Phase::Cancelling);
+        assert_eq!(ui.in_flight, 2);
+
+        // First reply (from CreateSession) must not leave Cancelling.
+        ui.response(
+            Response::AuthMessage { auth_message_type: AuthMessageType::Secret, auth_message: "Password:".into() },
+            &auth,
+        );
+        assert_eq!(ui.phase, Phase::Cancelling);
+        assert_eq!(ui.in_flight, 1);
+        assert!(req_rx.try_recv().is_err());
+
+        // Second reply (from CancelSession) must return to Idle without StartSession.
+        ui.response(Response::Success, &auth);
+        assert_eq!(ui.phase, Phase::Idle);
+        assert_eq!(ui.in_flight, 0);
+        assert!(req_rx.try_recv().is_err());
+        assert!(!ui.done);
+    }
+
+    #[test]
+    fn draw_on_narrow_screen_with_wide_font_does_not_panic() {
+        for (fw, fh, w, h) in [(16, 32, 480, 800), (16, 32, 32, 32)] {
+            let mut ui = test_ui(fw, fh, w, h);
+            ui.start = Instant::now() - Duration::from_secs(10);
+            let mut buf = vec![0u8; w * h];
+            ui.draw(&mut buf);
         }
     }
 }

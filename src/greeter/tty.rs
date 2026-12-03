@@ -84,13 +84,14 @@ impl Tty {
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut tty = Tty { orig, graphics, switching: false, pending: Vec::new() };
-        if graphics && unsafe { libc::ioctl(0, KDSETMODE, KD_GRAPHICS) } != 0 {
-            let err = io::Error::last_os_error();
-            drop(tty);
-            return Err(io::Error::new(err.kind(), format!("KDSETMODE (is stdin a VT?): {err}")));
-        }
+        let mut tty = Tty { orig, graphics: false, switching: false, pending: Vec::new() };
         if graphics {
+            if unsafe { libc::ioctl(0, KDSETMODE, KD_GRAPHICS) } != 0 {
+                let err = io::Error::last_os_error();
+                drop(tty);
+                return Err(io::Error::new(err.kind(), format!("KDSETMODE (is stdin a VT?): {err}")));
+            }
+            tty.graphics = true;
             unsafe {
                 libc::signal(libc::SIGUSR1, on_release as *const () as libc::sighandler_t);
                 libc::signal(libc::SIGUSR2, on_acquire as *const () as libc::sighandler_t);
@@ -187,6 +188,8 @@ fn decode(b: &[u8]) -> (Vec<Key>, usize) {
             [0x1b, b'[', b'1', b'2', b'~', ..] => (Some(Key::F2), 5),
             [0x1b, b'[', b'1', b'3', b'~', ..] => (Some(Key::F3), 5),
             [0x1b, b'[', b'1', b'4', b'~', ..] => (Some(Key::F4), 5),
+            // Incomplete Linux console F-key (`ESC [ [`) or SS3 (`ESC O`) prefix: wait for the next byte.
+            [0x1b, b'[', b'['] | [0x1b, b'O'] => break,
             // F5 on the console: ESC [ [ E
             [0x1b, b'[', b'[', _, ..] => (None, 4),
             [0x1b, b'O', _, ..] => (None, 3),
@@ -259,6 +262,9 @@ mod tests {
         // Other F-keys are swallowed, not typed as text.
         assert_eq!(decode(b"\x1b[[Ex"), (vec![Key::Char('x')], 5));
         assert_eq!(decode(b"\x1b[15~y"), (vec![Key::Char('y')], 6));
+        // Split F-key prefixes wait for the final byte instead of leaking it as text.
+        assert_eq!(decode(b"\x1b[["), (vec![], 0));
+        assert_eq!(decode(b"\x1bO"), (vec![], 0));
     }
 
     #[test]

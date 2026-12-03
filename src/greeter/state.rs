@@ -38,9 +38,11 @@ impl State {
     /// Writes atomically so a crash mid-write never leaves a torn file.
     pub fn save(&self) -> io::Result<()> {
         let tmp = self.dir.join("state.tmp");
-        let mut text = format!("user={}\nsession={}\n", self.user, self.session);
+        let clean = |s: &str| s.replace(['\r', '\n'], "");
+        let mut text = format!("user={}\nsession={}\n", clean(&self.user), clean(&self.session));
         for (k, v) in &self.screens {
-            text += &format!("{k}={v}\n");
+            let k = clean(k).replace('=', "");
+            text += &format!("{k}={}\n", clean(v));
         }
         fs::write(&tmp, text)?;
         fs::rename(tmp, self.dir.join("state"))
@@ -109,6 +111,20 @@ mod tests {
         assert_eq!(s.screen(&["a".to_string(), "b".to_string()]), Some("b"));
         assert_eq!(s.screen(&["a".to_string()]), None);
         assert_eq!((s.rotation("b"), s.rotation("a")), (Rotation::R270, Rotation::R0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newlines_in_values_do_not_corrupt_state() {
+        let dir = std::env::temp_dir().join(format!("foongreet-test-nl-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = State::load(dir.clone());
+        s.user = "alice".into();
+        s.session = "Wayland\nuser=evil".into();
+        s.save().unwrap();
+        let s = State::load(dir.clone());
+        assert_eq!(s.user, "alice");
+        assert_eq!(s.session, "Waylanduser=evil");
         fs::remove_dir_all(dir).unwrap();
     }
 }

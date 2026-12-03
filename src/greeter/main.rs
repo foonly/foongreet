@@ -72,10 +72,14 @@ fn parse_args() -> Result<Args, String> {
             "--preview" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').ok_or("--preview: expected WxH")?;
-                a.preview = Some((
+                let (w, h) = (
                     w.parse().map_err(|_| "--preview: bad width")?,
                     h.parse().map_err(|_| "--preview: bad height")?,
-                ));
+                );
+                if w == 0 || h == 0 {
+                    return Err("--preview: size must not be zero".into());
+                }
+                a.preview = Some((w, h));
                 a.mock |= std::env::var_os("GREETD_SOCK").is_none();
             }
             "--snapshot" => {
@@ -256,6 +260,11 @@ fn run() -> Result<(), String> {
                     }
                     _ => rotation = rotation.next(),
                 }
+                if id.is_some()
+                    && let Err(e) = state.save()
+                {
+                    eprintln!("foongreet: saving state: {e}");
+                }
                 let (w, h) = out.size();
                 crt = Crt::rotated(w, h, config.display.phosphor, rotation);
                 lum = vec![0; crt.lw * crt.lh];
@@ -268,13 +277,14 @@ fn run() -> Result<(), String> {
             }
         }
 
-        if let Some(path) = &args.snapshot {
-            if tube.is_on() && ui.time() > 3.0 {
-                let (w, h) = out.size();
-                let mut px = vec![0u32; w * h];
-                crt.render(&lum, ui.time(), 0.0, &mut px, w);
-                return output::snapshot::save(path, &px, w, h);
-            }
+        if let Some(path) = &args.snapshot
+            && tube.is_on()
+            && ui.time() > 3.0
+        {
+            let (w, h) = out.size();
+            let mut px = vec![0u32; w * h];
+            crt.render(&lum, ui.time(), 0.0, &mut px, w);
+            return output::snapshot::save(path, &px, w, h);
         }
 
         let quit = tty::QUIT.load(Ordering::SeqCst) || !out.is_open() || (ui.interrupted && (args.dev || args.mock));

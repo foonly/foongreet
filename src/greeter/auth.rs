@@ -52,17 +52,27 @@ impl Auth {
             })
         })
     }
+
+    #[cfg(test)]
+    pub fn test_pair() -> (Auth, Receiver<Request>, Sender<Response>) {
+        let (tx, req_rx) = channel();
+        let (resp_tx, rx) = channel();
+        (Auth { tx, rx }, req_rx, resp_tx)
+    }
 }
 
-fn spawn(mut call: impl FnMut(Request) -> Result<Response, String> + Send + 'static) -> Auth {
+fn spawn(mut call: impl FnMut(&Request) -> Result<Response, String> + Send + 'static) -> Auth {
     let (tx, req_rx) = channel::<Request>();
     let (resp_tx, rx) = channel();
     thread::spawn(move || {
-        for req in req_rx {
-            let resp = call(req).unwrap_or_else(|e| Response::Error {
+        for mut req in req_rx {
+            let resp = call(&req).unwrap_or_else(|e| Response::Error {
                 error_type: ErrorType::Error,
                 description: format!("greetd: {e}"),
             });
+            if let Request::PostAuthMessageResponse { response: Some(s) } = &mut req {
+                foongreet::wipe(s);
+            }
             if resp_tx.send(resp).is_err() {
                 break;
             }
