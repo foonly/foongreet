@@ -31,7 +31,11 @@ fn parse_gradient(list: &str) -> Result<Vec<[f32; 3]>, String> {
         .split(',')
         .map(|c| {
             let hex = c.trim().trim_start_matches('#');
-            let v = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6).ok_or(format!("--gradient: bad color {c}"))?;
+            let valid = hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            let v = valid
+                .then(|| u32::from_str_radix(hex, 16).ok())
+                .flatten()
+                .ok_or_else(|| format!("--gradient: bad color {c}"))?;
             Ok([(v >> 16) as f32 / 255.0, (v >> 8 & 0xff) as f32 / 255.0, (v & 0xff) as f32 / 255.0])
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -67,7 +71,13 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--gradient" => gradient = Some(parse_gradient(&val()?)?),
-            "--dim" => dim = val()?.parse::<f32>().map_err(|_| "--dim: expected a number")?.clamp(0.0, 1.0),
+            "--dim" => {
+                let d: f32 = val()?.parse().map_err(|_| "--dim: expected a number")?;
+                if !d.is_finite() {
+                    return Err("--dim: expected a finite number".into());
+                }
+                dim = d.clamp(0.0, 1.0);
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -103,5 +113,19 @@ fn main() -> ExitCode {
             eprintln!("foonpaper: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gradient_rejects_signed_and_short_colors() {
+        assert!(parse_gradient("#+000ff,#ffffff").is_err());
+        assert!(parse_gradient("#-000ff,#ffffff").is_err());
+        assert!(parse_gradient("#fff,#ffffff").is_err());
+        assert!(parse_gradient("#0d0820").is_err());
+        assert_eq!(parse_gradient("#000000,#ffffff").unwrap().len(), 2);
     }
 }
